@@ -3,6 +3,10 @@ target_link_libraries(bsdl_include_test PRIVATE BSDL::BSDL)
 
 add_test(NAME bsdl.include COMMAND bsdl_include_test)
 
+if(NOT BSDL_BUILD_TOOLS)
+    return()
+endif()
+
 add_executable(bsdl_png_test png_test.cpp ../bsdltool/png.cpp)
 target_link_libraries(bsdl_png_test PRIVATE BSDL::BSDL ZLIB::ZLIB)
 add_test(NAME bsdltool.png

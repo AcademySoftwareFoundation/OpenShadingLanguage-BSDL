@@ -5,6 +5,7 @@ cmake_minimum_required(VERSION 3.23)
 
 project(BSDL VERSION 0.1.0 LANGUAGES CXX)
 
+option(BSDL_BUILD_TOOLS "Build bsdltool and its associated tests" ON)
 option(BSDL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 if(BSDL_WARNINGS_AS_ERRORS)
     if(MSVC)
@@ -31,10 +32,12 @@ include(CTest)
 include(CMakePackageConfigHelpers)
 
 find_package(Imath CONFIG REQUIRED)
-find_package(ZLIB REQUIRED)
 
 add_subdirectory(core)
-add_subdirectory(bsdltool)
+if(BSDL_BUILD_TOOLS)
+    find_package(ZLIB REQUIRED)
+    add_subdirectory(bsdltool)
+endif()
 
 configure_package_config_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BSDLConfig.cmake.in"

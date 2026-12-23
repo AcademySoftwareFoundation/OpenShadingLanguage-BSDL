@@ -25,12 +25,21 @@ spectral Jakob-Hanika data are built and linked by CMake.
 
 ## Build and install
 
-BSDL requires a C++17 compiler, CMake 3.20 or newer, Imath, and zlib.
-The `BSDL::BSDL` target itself links Imath and the generated spectral LUT
-library; zlib is only needed by `bsdltool` and the PNG tests.
+BSDL requires a C++17 compiler, CMake 3.23 or newer, and Imath. The
+`BSDL::BSDL` target itself links Imath and the generated spectral LUT library;
+zlib is only needed by `bsdltool` and the PNG tests.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+cmake --install build --prefix /desired/install/prefix
+```
+
+To build and install only the core library, without `bsdltool`, zlib, or the
+image regression tests, disable `BSDL_BUILD_TOOLS`:
+
+```sh
+cmake -S . -B build -DBSDL_BUILD_TOOLS=OFF -DBUILD_TESTING=OFF
 cmake --build build --parallel
 cmake --install build --prefix /desired/install/prefix
 ```

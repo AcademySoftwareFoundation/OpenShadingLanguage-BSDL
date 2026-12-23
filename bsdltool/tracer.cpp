@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // https://github.com/AcademySoftwareFoundation/OpenShadingLanguage
 
-#include "BSDL/tools.h"
 #include <BSDL/config.h>
 
 using BSDLConfig = bsdl::BSDLDefaultConfig;
 #define BSDL_CONFIG
+
+#include <BSDL/tools.h>
 
 #include "rng.h"
 #include "tracer.h"

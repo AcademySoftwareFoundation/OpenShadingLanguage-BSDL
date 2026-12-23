@@ -43,7 +43,9 @@ def clang_format_version(executable: str) -> int | None:
     except (FileNotFoundError, subprocess.CalledProcessError):
         return None
 
-    match = re.search(r"(?:clang-format|LLVM)(?: version)? (\d+)", output)
+    match = re.search(
+        r"(?:clang-format|LLVM)(?: version)? (\d+)", output, flags=re.IGNORECASE
+    )
     return int(match.group(1)) if match else None
 
 
