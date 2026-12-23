@@ -3,7 +3,7 @@
 
 cmake_minimum_required(VERSION 3.23)
 
-project(BSDL VERSION 0.1.0 LANGUAGES CXX)
+project(BSDL VERSION 0.1 LANGUAGES CXX)
 
 option(BSDL_BUILD_TOOLS "Build bsdltool and its associated tests" ON)
 option(BSDL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
