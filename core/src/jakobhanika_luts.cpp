@@ -13,12 +13,34 @@
 
 #include <assert.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#ifdef _WIN32
+#include <string.h>
+#else
+#include <strings.h>
+#endif
+
 #include "parallel.h"
+
+namespace
+{
+
+int portable_strcasecmp(const char* lhs, const char* rhs)
+{
+#ifdef _WIN32
+    return _stricmp(lhs, rhs);
+#else
+    return strcasecmp(lhs, rhs);
+#endif
+}
+
+} // namespace
 
 /**
  * This file contains:
@@ -615,21 +637,21 @@ double gauss_newton(const double rgb[3], double coeffs[3], int it = 200)
 
 static Gamut parse_gamut(const char* str)
 {
-    if (!strcasecmp(str, "sRGB"))
+    if (!portable_strcasecmp(str, "sRGB"))
         return SRGB;
-    if (!strcasecmp(str, "eRGB"))
+    if (!portable_strcasecmp(str, "eRGB"))
         return ERGB;
-    if (!strcasecmp(str, "XYZ"))
+    if (!portable_strcasecmp(str, "XYZ"))
         return XYZ;
-    if (!strcasecmp(str, "ProPhotoRGB"))
+    if (!portable_strcasecmp(str, "ProPhotoRGB"))
         return ProPhotoRGB;
-    if (!strcasecmp(str, "ACES2065_1"))
+    if (!portable_strcasecmp(str, "ACES2065_1"))
         return ACES2065_1;
-    if (!strcasecmp(str, "ACEScg"))
+    if (!portable_strcasecmp(str, "ACEScg"))
         return ACEScg;
-    if (!strcasecmp(str, "REC2020"))
+    if (!portable_strcasecmp(str, "REC2020"))
         return REC2020;
-    if (!strcasecmp(str, "DCI_P3"))
+    if (!portable_strcasecmp(str, "DCI_P3"))
         return DCI_P3;
     return NO_GAMUT;
 }

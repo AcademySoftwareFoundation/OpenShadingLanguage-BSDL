@@ -24,7 +24,14 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compile_commands.json")
         "${CMAKE_CURRENT_BINARY_DIR}/compile_commands.json"
         "${CMAKE_CURRENT_SOURCE_DIR}/compile_commands.json"
         SYMBOLIC
+        RESULT compile_commands_link_result
     )
+    if(NOT compile_commands_link_result STREQUAL "0")
+        message(VERBOSE
+            "Could not create compile_commands.json symbolic link: "
+            "${compile_commands_link_result}"
+        )
+    endif()
 endif()
 
 include(GNUInstallDirs)
