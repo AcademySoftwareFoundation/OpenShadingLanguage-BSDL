@@ -4,6 +4,20 @@
 BSDL Release Notes
 ==================
 
+Release 0.2 (December 24, 2026) -- compared to 0.1
+--------------------------------------------------
+
+### Build and platform fixes
+
+- Fix spectral lookup-table generator builds with MSVC by using `_stricmp` on
+  Windows and `strcasecmp` on other platforms when parsing gamut names.
+- Add the generator's missing direct standard-library includes.
+- Make creation of the optional `compile_commands.json` symbolic link
+  nonfatal on systems, such as Windows without Developer Mode, where symbolic
+  links are unavailable.
+- Add Windows to the CI matrix, building and testing with MSVC and
+  vcpkg-provided Imath and zlib alongside the existing Linux and macOS jobs.
+
 Release 0.1 (December 23, 2026) -- first standalone release
 ------------------------------------------------------------
 
@@ -71,5 +85,4 @@ major version are intended to preserve source and link compatibility. Major
 releases may break source or link compatibility. Until version 1.0, the API
 and ABI should still be considered unstable.
 
-Stable releases use immutable, signed `vMAJOR.MINOR` tags. This is the first
-release, so there is no previous BSDL version for comparison.
+Stable releases use immutable, signed `vMAJOR.MINOR` tags.
