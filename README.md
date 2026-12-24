@@ -47,7 +47,7 @@ cmake --install build --prefix /desired/install/prefix
 An installed consumer can use:
 
 ```cmake
-find_package(BSDL 0.1 CONFIG REQUIRED)
+find_package(BSDL 0.2 CONFIG REQUIRED)
 target_link_libraries(my_target PRIVATE BSDL::BSDL)
 ```
 
@@ -61,7 +61,7 @@ the same major version are intended to preserve source and link compatibility.
 Major releases may break source or link compatibility. Until version 1.0, the
 API and ABI should still be considered unstable.
 
-Stable releases use immutable `vMAJOR.MINOR` tags, such as `v0.1`. Official
+Stable releases use immutable `vMAJOR.MINOR` tags, such as `v0.2`. Official
 release tags are signed. See [CHANGES.md](CHANGES.md) for release notes.
 
 ## bsdltool
