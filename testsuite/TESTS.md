@@ -45,3 +45,5 @@
 | mtx-sheen-zeltner-furnace | ![mtx-sheen-zeltner-furnace](references/mtx-sheen-zeltner-furnace.png) |
 | mtx-translucent | ![mtx-translucent](references/mtx-translucent.png) |
 | mtx-translucent-furnace | ![mtx-translucent-furnace](references/mtx-translucent-furnace.png) |
+| layered-hair | ![layered-hair](references/layered-hair.png) |
+| physical-hair | ![physical-hair](references/physical-hair.png) |

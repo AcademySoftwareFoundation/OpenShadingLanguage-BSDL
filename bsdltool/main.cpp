@@ -16,6 +16,7 @@ using BSDLConfig = bsdl::BSDLDefaultConfig;
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,11 +29,11 @@ void print_usage(const char* program, const BsdfRegistry& registry)
     std::fprintf(
         stderr,
         "Usage: %s render --bsdf '[(R,G,B)] NAME(ARGUMENT, ...)'\n"
-        "       [--bsdf ...] ... [options]\n"
+        "       [--bsdf ...] [--fur MFP,UP_X,UP_Y,UP_Z] [options]\n"
         "       %s diff <reference.png> <result.png> [--threshold N] [--scale N] [-o "
         "FILE]\n"
         "Options: -o FILE, --output FILE --resolution N --samples N --depth N --seed N\n"
-        "         --threads N\n"
+        "         --threads N --fur MFP,UP_X,UP_Y,UP_Z\n"
         "         --exposure STOPS --noshadow --ground COLOR1 COLOR2 SCALE\n"
         "         -L X,Y,Z R,G,B ANGLE_DEGREES INTENSITY\n"
         "Available BSDFs:\n",
@@ -79,7 +80,7 @@ Scene::Light prepare_light(Scene::Light light)
     return light;
 }
 
-void add_default_lights(SimpleSphere& scene)
+void add_default_lights(Scene& scene)
 {
     scene.lights = { prepare_light({ { -1, 0.5f, 0 }, 45.0f, { 1, 0.7f, 0.4f }, 1.0f }),
                      prepare_light({ { 1, 1, -0.6f }, 5.0f, { 1, 0.98f, 0.92f }, 1.0f }),
@@ -96,10 +97,25 @@ int render_main(int argc, char* argv[])
         return argc < 3 ? 2 : 0;
     }
 
-    std::string  output     = "bsdf.png";
-    int          resolution = 512, samples = 64, depth = 1, seed = 1, threads = 0;
-    float        exposure = 1;
-    SimpleSphere scene;
+    std::string output     = "bsdf.png";
+    int         resolution = 512, samples = 64, depth = 1, seed = 1, threads = 0;
+    float       exposure = 1;
+
+    // Select the scene before processing options so common settings can be
+    // applied directly, regardless of where --fur appears on the command line.
+    std::unique_ptr<Scene> scene;
+    SimpleFurball*         furball = nullptr;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fur") {
+            auto instance = std::make_unique<SimpleFurball>();
+            furball       = instance.get();
+            scene         = std::move(instance);
+            break;
+        }
+    }
+    if (!scene)
+        scene = std::make_unique<SimpleSphere>();
+
     // Each --bsdf appends a layer below the previous ones. render() combines
     // the list with a GroupBsdf, weighting each layer by the product of the
     // filter_o() of all the layers on top of it.
@@ -134,20 +150,39 @@ int render_main(int argc, char* argv[])
             continue;
         else if (option == "--threads" && i < argc && parse_positive(argv[i++], threads))
             continue;
-        else if (option == "--exposure" && i < argc && parse_float(argv[i++], exposure))
+        else if (option == "--fur" && i < argc) {
+            const std::string_view specification = argv[i++];
+            const std::size_t      separator     = specification.find(',');
+            float                  mean_free_path;
+            Imath::V3f             up;
+            if (separator == std::string_view::npos ||
+                !parse_float(trim_string(specification.substr(0, separator)),
+                             mean_free_path) ||
+                !parse_vector(trim_string(specification.substr(separator + 1)), up) ||
+                !(mean_free_path > 0) || !std::isfinite(mean_free_path) ||
+                up.length2() == 0 || !std::isfinite(up.x) || !std::isfinite(up.y) ||
+                !std::isfinite(up.z)) {
+                std::fprintf(stderr,
+                             "Invalid --fur specification; expected "
+                             "MFP,UP_X,UP_Y,UP_Z with positive MFP and nonzero up\n");
+                return 2;
+            }
+            furball->mean_free_path = mean_free_path;
+            furball->up             = up.normalized();
+        } else if (option == "--exposure" && i < argc && parse_float(argv[i++], exposure))
             continue;
         else if (option == "--noshadow")
-            scene.shadows = false;
+            scene->shadows = false;
         else if (option == "--ground" && i + 2 < argc) {
-            if (!parse_vector(argv[i++], scene.ground_color1) ||
-                !parse_vector(argv[i++], scene.ground_color2) ||
-                !parse_positive_float(argv[i++], scene.ground_scale)) {
+            if (!parse_vector(argv[i++], scene->ground_color1) ||
+                !parse_vector(argv[i++], scene->ground_color2) ||
+                !parse_positive_float(argv[i++], scene->ground_scale)) {
                 std::fprintf(stderr, "Invalid --ground specification\n");
                 return 2;
             }
-            scene.ground = true;
+            scene->ground = true;
         } else if (option == "-L" && i + 3 < argc) {
-            SimpleSphere::Light light;
+            Scene::Light light;
             if (!parse_vector(argv[i++], light.direction) ||
                 !parse_vector(argv[i++], light.color) ||
                 !parse_float(argv[i++], light.angle) ||
@@ -157,7 +192,7 @@ int render_main(int argc, char* argv[])
                 std::fprintf(stderr, "Invalid -L light specification\n");
                 return 2;
             }
-            scene.lights.push_back(prepare_light(light));
+            scene->lights.push_back(prepare_light(light));
         } else {
             std::fprintf(stderr, "Invalid render option: %s\n", option.data());
             return 2;
@@ -167,11 +202,11 @@ int render_main(int argc, char* argv[])
         std::fprintf(stderr, "Missing --bsdf definition\n");
         return 2;
     }
-    if (scene.lights.empty())
-        add_default_lights(scene);
+    if (scene->lights.empty())
+        add_default_lights(*scene);
 
     std::vector<Imath::C3f> image;
-    render(scene,
+    render(*scene,
            instances,
            image,
            resolution,

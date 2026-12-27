@@ -10,8 +10,11 @@
 #include <string_view>
 #include <vector>
 
+class Rng;
+
 struct Ray {
     Imath::V3f origin;
+    // Scene intersection routines currently assume a normalized direction.
     Imath::V3f direction;
     Imath::C3f weight; // throughput
     float      tmin;
@@ -24,6 +27,8 @@ struct Ray {
 };
 
 struct Scene {
+    virtual ~Scene() = default;
+
     struct Light {
         Imath::V3f direction; // infinite
         float      angle; // Apperture in radians, PI would cover the whole unit sphere
@@ -37,22 +42,32 @@ struct Scene {
         Imath::V3f N;
         Imath::V3f Nf;
         Imath::V3f Ngf;
+        // Hair tangent, independent of the surface normal. Zero when the
+        // hit has no meaningful tangent (currently ordinary sphere hits).
+        Imath::V3f T;
         float      u;
         float      v;
         float      outer_ior;
         float      path_roughness;
-        bool       backfacing;
+        // Per-hit hair curve offset in [-1, 1]. Zero on non-hair hits.
+        float offset;
+        bool  backfacing;
         // propagated from Ray
         int x, y, sample_index, depth;
     };
     struct Hit {
         float t;
         // Hit primitive. A negative value denotes a ray miss.
+        // t is relative to ray.origin, which trace() may advance through media.
         int obj;
     };
 
-    virtual Hit           trace(const Ray& ray) const                          = 0;
-    virtual ShaderGlobals globals_at_hit(const Ray& ray, const Hit& hit) const = 0;
+    virtual Hit trace(Ray& ray, Rng& rng) const = 0;
+    virtual ShaderGlobals
+    globals_at_hit(const Ray& ray, const Hit& hit, Rng& rng) const = 0;
+    // Whether the scene contains a participating medium. Such scenes still
+    // trace indirect rays with --noshadow; that option only skips shadow rays.
+    virtual bool has_medium() const { return false; }
 
     std::vector<Light> lights;
     bool               shadows       = true;
@@ -98,14 +113,32 @@ const BsdfGlobal* find_bsdf_global(std::string_view name);
 
 struct SimpleSphere : public Scene {
     // The CSG difference of the unit sphere and a hardcoded spherical bite.
-    Hit           trace(const Ray& ray) const override;
-    ShaderGlobals globals_at_hit(const Ray& ray, const Hit& hit) const override;
+    Hit           trace(Ray& ray, Rng& rng) const override;
+    ShaderGlobals globals_at_hit(const Ray& ray, const Hit& hit, Rng& rng) const override;
 
     Imath::V3f bite_center = { 1.0f, 1.0f, 1.0f };
     float      bite_radius = 1.3f;
+
+  protected:
+    // CSG boundary and ground queries shared with volumetric variants.
+    Hit  trace_solid(const Ray& ray) const;
+    Hit  trace_ground(const Ray& ray, Hit nearest) const;
+    bool inside_solid(const Imath::V3f& position) const;
 };
 
-void render(const SimpleSphere&              scene,
+struct SimpleFurball : public SimpleSphere {
+    // The SimpleSphere solid filled with a homogeneous procedural hair medium.
+    Hit           trace(Ray& ray, Rng& rng) const override;
+    ShaderGlobals globals_at_hit(const Ray& ray, const Hit& hit, Rng& rng) const override;
+    bool          has_medium() const override { return true; }
+
+    // Homogeneous collision density is 1 / mean_free_path. Must be positive.
+    float mean_free_path = 0.1f;
+    // Reference direction used to construct the procedural hair tangent.
+    Imath::V3f up = { 0, 1, 0 };
+};
+
+void render(const Scene&                     scene,
             const std::vector<BsdfInstance>& instances,
             std::vector<Imath::C3f>&         image,
             int                              resolution,
