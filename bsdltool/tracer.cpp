@@ -41,8 +41,7 @@ float power_heuristic(float a, float b)
     return a2 / (a2 + b2);
 }
 
-Imath::C3f
-environment(const SimpleSphere& scene, const Imath::V3f& direction, float bsdf_pdf)
+Imath::C3f environment(const Scene& scene, const Imath::V3f& direction, float bsdf_pdf)
 {
     Imath::C3f result(0);
     for (const auto& light : scene.lights) {
@@ -56,7 +55,7 @@ environment(const SimpleSphere& scene, const Imath::V3f& direction, float bsdf_p
     return result;
 }
 
-Imath::C3f ground_color(const SimpleSphere& scene, const Imath::V3f& position)
+Imath::C3f ground_color(const Scene& scene, const Imath::V3f& position)
 {
     const int x = static_cast<int>(std::floor(position.x * scene.ground_scale));
     const int z = static_cast<int>(std::floor(position.z * scene.ground_scale));
@@ -123,13 +122,15 @@ Bsdf* shade(BsdfStorage (&storage)[GROUP_BSDF_MAX + 1],
 
 // Accumulate each light directly into radiance to preserve summation order
 // across path vertices. All lights share the same random sample, as before.
-void direct_lighting(const SimpleSphere&         scene,
+void direct_lighting(const Scene&                scene,
                      const Bsdf&                 bsdf,
                      const Scene::ShaderGlobals& globals,
                      const Ray&                  ray,
                      const Imath::V3f&           light_random,
-                     Imath::C3f&                 radiance)
+                     Imath::C3f&                 radiance,
+                     unsigned                    seed)
 {
+    Rng medium_rng(seed ^ 0x27d4eb2fu, ray.x, ray.y, ray.sample_index, ray.depth);
     for (const auto& light : scene.lights) {
         const Imath::V3f   wi = sample_cone(light.direction, light.angle, light_random);
         const bsdl::Sample sample       = bsdf.eval(globals.wo, wi);
@@ -137,7 +138,7 @@ void direct_lighting(const SimpleSphere&         scene,
         const float        light_weight = light.intensity / light_pdf;
         if (sample.pdf <= MIN_PDF || light_pdf <= MIN_PDF)
             continue;
-        const Ray  shadow_ray = { globals.P + wi * 1e-4f,
+        Ray        shadow_ray = { globals.P + wi * 1e-4f,
                                   wi,
                                   { 1, 1, 1 },
                                   1e-4f,
@@ -149,7 +150,8 @@ void direct_lighting(const SimpleSphere&         scene,
                                   ray.y,
                                   ray.sample_index,
                                   ray.depth };
-        const bool visible    = !scene.shadows || scene.trace(shadow_ray).obj < 0;
+        const bool visible =
+            !scene.shadows || scene.trace(shadow_ray, medium_rng).obj < 0;
         if (visible && sample.pdf > 0)
             radiance += ray.weight * sample.weight.toRGB(0) * sample.pdf *
                         power_heuristic(light_pdf, sample.pdf) * light.color *
@@ -157,7 +159,7 @@ void direct_lighting(const SimpleSphere&         scene,
     }
 }
 
-Imath::C3f trace(const SimpleSphere&              scene,
+Imath::C3f trace(const Scene&                     scene,
                  const std::vector<BsdfInstance>& instances,
                  Ray                              ray,
                  int                              max_depth,
@@ -165,17 +167,26 @@ Imath::C3f trace(const SimpleSphere&              scene,
 {
     Imath::C3f radiance(0);
     float      path_roughness = 0;
+    // Medium traversal advances ray.origin and reduces ray.tmax. Each new
+    // scattering segment starts a fresh interval with the original tmax.
+    const float ray_tmax = ray.tmax;
+    Rng         medium_rng(seed ^ 0x85ebca6bu, ray.x, ray.y, ray.sample_index, 0);
+    Rng         offset_rng(seed ^ 0xc2b2ae35u, ray.x, ray.y, ray.sample_index, 0);
+    Scene::Hit  hit{};
+    bool        have_hit = false;
     for (int depth = 0; depth <= max_depth; ++depth) {
         Rng light_rng(seed, ray.x, ray.y, ray.sample_index, depth);
         Rng bsdf_rng(seed ^ 0x9e3779b9u, ray.x, ray.y, ray.sample_index, depth);
-        const Scene::Hit hit = scene.trace(ray);
+        if (!have_hit)
+            hit = scene.trace(ray, medium_rng);
+        have_hit = false;
         if (hit.obj < 0) {
             radiance +=
                 ray.weight * environment(scene, ray.direction, depth == 0 ? 0 : ray.pdf);
             break;
         }
 
-        Scene::ShaderGlobals globals = scene.globals_at_hit(ray, hit);
+        Scene::ShaderGlobals globals = scene.globals_at_hit(ray, hit, offset_rng);
         globals.path_roughness       = path_roughness;
         // One slot per child BSDF (or the ground lobe), plus one for the
         // group that combines them.
@@ -198,7 +209,7 @@ Imath::C3f trace(const SimpleSphere&              scene,
             bsdf = shade(storage, instances, globals);
         }
 
-        direct_lighting(scene, *bsdf, globals, ray, light_rng.next(), radiance);
+        direct_lighting(scene, *bsdf, globals, ray, light_rng.next(), radiance, seed);
 
         const bsdl::Sample sample = bsdf->sample(globals.wo, bsdf_rng.next());
         const Imath::V3f   wi     = sample.wi;
@@ -206,14 +217,26 @@ Imath::C3f trace(const SimpleSphere&              scene,
             break;
         ray.origin    = globals.P + wi * 1e-4f;
         ray.direction = wi;
+        ray.tmin      = 1e-4f;
+        ray.tmax      = ray_tmax;
         ray.weight *= sample.weight.toRGB(0);
         ray.path_roughness = sample.roughness;
         ray.pdf            = sample.pdf;
         ray.depth          = depth + 1;
-        if (!scene.shadows || scene.trace(ray).obj < 0) {
+        if (!scene.shadows && !scene.has_medium()) {
             radiance += ray.weight * environment(scene, ray.direction, ray.pdf);
             break;
         }
+
+        // Sample the next segment once and carry its hit into the next
+        // iteration. In particular, do not sample a volume twice when
+        // testing whether the environment is visible.
+        hit = scene.trace(ray, medium_rng);
+        if (hit.obj < 0) {
+            radiance += ray.weight * environment(scene, ray.direction, ray.pdf);
+            break;
+        }
+        have_hit = true;
         // The camera hit is depth 0; max_depth counts indirect continuations.
         // Keep the BSDF-sampled environment contribution above even at the limit.
         if (depth == max_depth)
@@ -234,7 +257,129 @@ Imath::C3f trace(const SimpleSphere&              scene,
 
 } // namespace
 
-Scene::Hit SimpleSphere::trace(const Ray& ray) const
+Scene::Hit SimpleFurball::trace(Ray& ray, Rng& rng) const
+{
+    constexpr float epsilon = 1e-4f;
+    if (mean_free_path <= 0.0f)
+        return trace_ground(ray, { ray.tmax, -1 });
+
+    // Walk the same CSG boundaries as SimpleSphere, but treat the intervals
+    // between entry and exit as participating medium instead of surfaces.
+    // A miss may use the advanced ray origin; Hit::t is always relative to
+    // the origin returned in ray.
+    Ray cursor = ray;
+    for (int boundary = 0; boundary < 64; ++boundary) {
+        const bool inside     = inside_solid(cursor.origin);
+        const Hit  solid_hit  = trace_solid(cursor);
+        const Hit  ground_hit = trace_ground(cursor, { cursor.tmax, -1 });
+        const Hit  nearest =
+            ground_hit.obj >= 0 && (solid_hit.obj < 0 || ground_hit.t < solid_hit.t)
+                 ? ground_hit
+                 : solid_hit;
+        if (nearest.obj < 0)
+            return inside ? Hit{ ray.tmax, -1 } : nearest;
+
+        if (!inside) {
+            if (nearest.obj == 2) {
+                ray.origin = cursor.origin;
+                ray.tmin   = cursor.tmin;
+                ray.tmax   = cursor.tmax;
+                return nearest;
+            }
+            const float advance = nearest.t + epsilon;
+            cursor.origin += advance * cursor.direction;
+            cursor.tmin = epsilon;
+            cursor.tmax -= advance;
+            continue;
+        }
+
+        // Sample a collision in [cursor origin, solid exit].
+        const float end = std::min(nearest.t, cursor.tmax);
+        if (cursor.tmin < end) {
+            const float xi = std::max(1e-7f, 1.0f - rng.next().x);
+            const float t  = cursor.tmin - std::log(xi) * mean_free_path;
+            if (t < end) {
+                ray.origin = cursor.origin;
+                ray.tmin   = cursor.tmin;
+                ray.tmax   = cursor.tmax;
+                return { t, 0 };
+            }
+        }
+        if (nearest.obj == 2 || nearest.t > cursor.tmax) {
+            ray.origin = cursor.origin;
+            ray.tmin   = cursor.tmin;
+            ray.tmax   = cursor.tmax;
+            return nearest;
+        }
+
+        // No collision before this exit. Commit the transparent advancement
+        // to the caller's ray and look for another solid interval.
+        const float advance = nearest.t + epsilon;
+        ray.origin          = cursor.origin + advance * cursor.direction;
+        ray.tmin            = epsilon;
+        ray.tmax            = cursor.tmax - advance;
+        cursor              = ray;
+    }
+    return { ray.tmax, -1 };
+}
+
+Scene::ShaderGlobals
+SimpleFurball::globals_at_hit(const Ray& ray, const Hit& hit, Rng& rng) const
+{
+    const Imath::V3f position = ray.origin + hit.t * ray.direction;
+    if (hit.obj == 2) {
+        const Imath::V3f normal  = { 0, 1, 0 };
+        const Imath::V3f tangent = { 1, 0, 0 };
+        return {
+            -ray.direction, position,   normal,     normal,        normal,
+            tangent,        position.x, position.z, ray.outer_ior, ray.path_roughness,
+            0.0f,           false,      ray.x,      ray.y,         ray.sample_index,
+            ray.depth
+        };
+    }
+
+    const Imath::V3f R = position.normalized();
+    // Hair direction is tangent to the radial direction. The normal is
+    // view-dependent by design for this procedural fiber representation.
+    Imath::V3f tangent = R.cross(up);
+    if (tangent.length2() <= 1e-12f * up.length2())
+        tangent = bsdl::Frame(R).X;
+    else
+        tangent.normalize();
+    Imath::V3f normal = tangent.cross(-ray.direction).cross(tangent);
+    // The view-dependent normal degenerates when wo is parallel to T.
+    // Keep it usable for BSDFs that also consume N (for example hair_diffuse).
+    if (normal.length2() <= 1e-12f)
+        normal = bsdl::Frame(tangent).X;
+    else
+        normal.normalize();
+
+    return { -ray.direction,
+             position,
+             normal,
+             normal,
+             normal,
+             tangent,
+             0.0f,
+             0.0f,
+             ray.outer_ior,
+             ray.path_roughness,
+             2.0f * rng.next().x - 1.0f,
+             false,
+             ray.x,
+             ray.y,
+             ray.sample_index,
+             ray.depth };
+}
+
+bool SimpleSphere::inside_solid(const Imath::V3f& position) const
+{
+    constexpr float epsilon = 1e-5f;
+    return position.length2() < 1.0f - epsilon &&
+           (position - bite_center).length2() >= bite_radius * bite_radius - epsilon;
+}
+
+Scene::Hit SimpleSphere::trace_solid(const Ray& ray) const
 {
     constexpr float epsilon = 1e-5f;
     Hit             nearest{ ray.tmax, -1 };
@@ -261,12 +406,23 @@ Scene::Hit SimpleSphere::trace(const Ray& ray) const
 
     consider_sphere({ 0, 0, 0 }, 1.0f, 0);
     consider_sphere(bite_center, bite_radius, 1);
+    return nearest;
+}
+
+Scene::Hit SimpleSphere::trace_ground(const Ray& ray, Hit nearest) const
+{
+    constexpr float epsilon = 1e-5f;
     if (ground && std::abs(ray.direction.y) > epsilon) {
         const float t = (-1.0f - ray.origin.y) / ray.direction.y;
         if (t > ray.tmin && t < nearest.t)
             nearest = { t, 2 };
     }
     return nearest;
+}
+
+Scene::Hit SimpleSphere::trace(Ray& ray, Rng&) const
+{
+    return trace_ground(ray, trace_solid(ray));
 }
 
 const BsdfGlobal* find_bsdf_global(std::string_view name)
@@ -278,8 +434,13 @@ const BsdfGlobal* find_bsdf_global(std::string_view name)
         { "N", bsdl::ParamType::VECTOR, offsetof(Globals, N), sizeof(Globals::N) },
         { "Nf", bsdl::ParamType::VECTOR, offsetof(Globals, Nf), sizeof(Globals::Nf) },
         { "Ngf", bsdl::ParamType::VECTOR, offsetof(Globals, Ngf), sizeof(Globals::Ngf) },
+        { "T", bsdl::ParamType::VECTOR, offsetof(Globals, T), sizeof(Globals::T) },
         { "u", bsdl::ParamType::FLOAT, offsetof(Globals, u), sizeof(Globals::u) },
         { "v", bsdl::ParamType::FLOAT, offsetof(Globals, v), sizeof(Globals::v) },
+        { "curve_offset",
+          bsdl::ParamType::FLOAT,
+          offsetof(Globals, offset),
+          sizeof(Globals::offset) },
         { "outer_ior",
           bsdl::ParamType::FLOAT,
           offsetof(Globals, outer_ior),
@@ -306,35 +467,27 @@ const BsdfGlobal* find_bsdf_global(std::string_view name)
     return nullptr;
 }
 
-Scene::ShaderGlobals SimpleSphere::globals_at_hit(const Ray& ray, const Hit& hit) const
+Scene::ShaderGlobals
+SimpleSphere::globals_at_hit(const Ray& ray, const Hit& hit, Rng&) const
 {
     const Imath::V3f position = ray.origin + hit.t * ray.direction;
     if (hit.obj == 2) {
-        const Imath::V3f normal = { 0, 1, 0 };
-        const Imath::V3f wo     = -ray.direction;
-        return { wo,
-                 position,
-                 normal,
-                 normal,
-                 normal,
-                 position.x,
-                 position.z,
-                 ray.outer_ior,
-                 ray.path_roughness,
-                 false,
-                 ray.x,
-                 ray.y,
-                 ray.sample_index,
+        const Imath::V3f normal  = { 0, 1, 0 };
+        const Imath::V3f tangent = { 1, 0, 0 };
+        const Imath::V3f wo      = -ray.direction;
+        return { wo,       position,   normal,     normal,        normal,
+                 tangent,  position.x, position.z, ray.outer_ior, ray.path_roughness,
+                 0.0f,     false,      ray.x,      ray.y,         ray.sample_index,
                  ray.depth };
     }
     const Imath::V3f spherical_position =
         hit.obj == 0 ? position.normalized() : (position - bite_center).normalized();
     Imath::V3f       normal     = hit.obj == 0 ? spherical_position : -spherical_position;
+    const Imath::V3f tangent    = {};
     const Imath::V3f wo         = -ray.direction;
     const bool       backfacing = normal.dot(wo) < 0;
-    const Imath::V3f facing_normal   = backfacing ? -normal : normal;
-    constexpr float  one_over_pi     = 0.31830988618379067154f;
-    constexpr float  one_over_two_pi = 0.15915494309189533577f;
+    const Imath::V3f facing_normal = backfacing ? -normal : normal;
+    constexpr float  one_over_pi   = 0.31830988618379067154f;
     const Imath::V3f uv_position =
         hit.obj == 0 ? spherical_position
                      : bsdl::Frame((-bite_center).normalized()).local(spherical_position);
@@ -342,12 +495,13 @@ Scene::ShaderGlobals SimpleSphere::globals_at_hit(const Ray& ray, const Hit& hit
     // Gradient from left to right. Squared to compress the range to the left, because we mostly use
     // v for roughness.
     const float v = bsdl::pown<2>(bsdl::CLAMP(0.5f * (1 + spherical_position.x), 0, 1));
-    return { wo,    position, normal,           facing_normal,      facing_normal,
-             u,     v,        ray.outer_ior,    ray.path_roughness, backfacing,
-             ray.x, ray.y,    ray.sample_index, ray.depth };
+    return { wo,       position,   normal, facing_normal, facing_normal,
+             tangent,  u,          v,      ray.outer_ior, ray.path_roughness,
+             0.0f,     backfacing, ray.x,  ray.y,         ray.sample_index,
+             ray.depth };
 }
 
-void render(const SimpleSphere&              scene,
+void render(const Scene&                     scene,
             const std::vector<BsdfInstance>& instances,
             std::vector<Imath::C3f>&         image,
             int                              resolution,

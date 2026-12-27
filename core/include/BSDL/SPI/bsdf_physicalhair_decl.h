@@ -65,6 +65,7 @@ template <typename BSDF_ROOT> struct PhysicalHairLobe : public Lobe<BSDF_ROOT> {
                    R::param(&D::scattering),
                    R::param(&D::force_eta),
                    R::param(&D::flags),
+                   R::param(&D::h, "curve_offset"),
                    R::close() } };
     }
 
@@ -213,6 +214,7 @@ template <typename BSDF_ROOT> struct HairSpecularLobe : public Lobe<BSDF_ROOT> {
                    R::param(&D::absorption),
                    R::param(&D::flatten_density),
                    R::param(&D::force_eta),
+                   R::param(&D::h, "curve_offset"),
                    R::close() } };
     }
 
