@@ -16,6 +16,7 @@
 #include <BSDL/MTX/bsdf_schlick_impl.h>
 #include <BSDL/MTX/bsdf_sheen_impl.h>
 #include <BSDL/MTX/bsdf_translucent_impl.h>
+#include <BSDL/MTX/bsdf_chianghair_impl.h>
 #include <BSDL/SPI/bsdf_backscatter_impl.h>
 #include <BSDL/SPI/bsdf_clearcoat_impl.h>
 #include <BSDL/SPI/bsdf_dielectric_impl.h>
@@ -77,6 +78,7 @@ using VirtualBsdf = bsdl::StaticVirtual<bsdl::spi::DiffuseLobe<Bsdf>,
                                         bsdl::mtx::SchlickLobe<Bsdf>,
                                         bsdl::mtx::SheenLobe<Bsdf>,
                                         bsdl::mtx::TranslucentLobe<Bsdf>,
+                                        bsdl::mtx::ChiangHairLobe<Bsdf>,
                                         GroupBsdf<GROUP_BSDF_MAX>>;
 
 using BsdfLobes = VirtualBsdf::types;

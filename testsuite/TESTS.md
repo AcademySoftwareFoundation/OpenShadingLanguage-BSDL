@@ -47,3 +47,4 @@
 | mtx-translucent-furnace | ![mtx-translucent-furnace](references/mtx-translucent-furnace.png) |
 | layered-hair | ![layered-hair](references/layered-hair.png) |
 | physical-hair | ![physical-hair](references/physical-hair.png) |
+| mtx-chiang-hair | ![mtx-chiang-hair](references/mtx-chiang-hair.png) |
