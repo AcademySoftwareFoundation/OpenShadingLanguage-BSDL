@@ -86,7 +86,7 @@ template <int N> struct StaticCdf {
         }
         return total;
     }
-    BSDL_INLINE_METHOD float sample(float x, int* idx, float* pdf)
+    BSDL_INLINE_METHOD float sample(float x, int* idx, float* pdf) const
     {
         // We have to do it this way, get idx, lo and hi from the search because
         // if we get only idx and fetch lo and hi from it, that's random access

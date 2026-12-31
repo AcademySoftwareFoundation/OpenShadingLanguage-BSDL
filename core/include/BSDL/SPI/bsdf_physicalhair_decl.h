@@ -6,15 +6,14 @@
 
 #include <array>
 
-#include <BSDL/bsdf_decl.h>
-#include <BSDL/cdf_decl.h>
+#include <BSDL/MTX/bsdf_chianghair_decl.h>
 
 BSDL_ENTER_NAMESPACE
 
 namespace spi
 {
 
-static constexpr int P_MAX = 3;
+static constexpr int P_MAX = mtx::P_MAX;
 
 // From "An Energy-Conserving Hair Reflectance Model" (Weta)
 // and  "Importance Sampling for Physically-Based Hair Fiber Models" d'Eon et al
@@ -22,8 +21,9 @@ static constexpr int P_MAX = 3;
 //       Tracing" (Disney)
 // A physically based hair BSDF with four lobes R, TT, TRT and a fourth
 // simplified sum of the remaining bounces.
-template <typename BSDF_ROOT> struct PhysicalHairLobe : public Lobe<BSDF_ROOT> {
-    using Base = Lobe<BSDF_ROOT>;
+template <typename BSDF_ROOT>
+struct PhysicalHairLobe : public mtx::ChiangHairLobe<BSDF_ROOT> {
+    using Base = mtx::ChiangHairLobe<BSDF_ROOT>;
 
     static constexpr LabelSet labels = { Label::GLOSSY,
                                          Label::FRONT,
@@ -77,17 +77,10 @@ template <typename BSDF_ROOT> struct PhysicalHairLobe : public Lobe<BSDF_ROOT> {
     static constexpr const char* name() { return "physical_hair"; }
     static constexpr const char* space() { return "spi"; }
 
-    BSDL_INLINE_METHOD Sample eval_impl(const Imath::V3f& wo, const Imath::V3f& wi) const;
-    BSDL_INLINE_METHOD Sample sample_impl(const Imath::V3f& wo,
-                                          const Imath::V3f& _rnd) const;
+  protected:
+    template <typename> friend struct HairDiffuseLobe;
+    template <typename> friend struct HairSpecularLobe;
 
-    BSDL_INLINE_METHOD StaticCdf<P_MAX + 1> lobe_cdf() const;
-
-    static BSDL_INLINE_METHOD std::array<Power, P_MAX + 1>
-    Ap(float cosThetaO, float eta, float h, const Power T, float lambda_0);
-    static BSDL_INLINE_METHOD
-        std::pair<std::array<float, P_MAX>, std::array<float, P_MAX>>
-        sincos_alpha(float offset);
     static BSDL_INLINE_METHOD
         std::pair<std::array<float, P_MAX + 1>, std::array<float, P_MAX + 1>>
         variances(float lrough,
@@ -95,26 +88,8 @@ template <typename BSDF_ROOT> struct PhysicalHairLobe : public Lobe<BSDF_ROOT> {
                   float arough,
                   float scattering,
                   float cosThetaO);
-    static BSDL_INLINE_METHOD float log_bessi0(float x);
-    static BSDL_INLINE_METHOD float bessi0_time_exp(float x, float exponent);
-    static BSDL_INLINE_METHOD float
-    Mp(float cosThetaI, float cosThetaO, float sinThetaI, float sinThetaO, float v);
-    static BSDL_INLINE_METHOD float Phi(int p, float gammaO, float gammaT);
-    static BSDL_INLINE_METHOD float TrimmedLogistic(float x, float s);
-    static BSDL_INLINE_METHOD float
-    Np(float phi, int p, float s, float gammaO, float gammaT);
-    static BSDL_INLINE_METHOD float SampleTrimmedLogistic(float u, float s);
     static BSDL_INLINE_METHOD float RemapLongitudinalRoughness(float lr);
     static BSDL_INLINE_METHOD float RemapAzimuthalRoughness(float ar);
-
-    std::array<Power, P_MAX + 1> ap;
-    float                        lrough;
-    float                        trough;
-    float                        arough;
-    float                        scattering;
-    // These are for angles from -pi/2 to pi/2
-    float gammaO, gammaT;
-    float offset;
 };
 
 template <typename BSDF_ROOT> struct HairDiffuseLobe : public Lobe<BSDF_ROOT> {
@@ -241,6 +216,7 @@ template <typename BSDF_ROOT> struct HairSpecularLobe : public Lobe<BSDF_ROOT> {
     float gammaO, gammaT;         // -pi/2 to pi/2 angle
     float sin2kAlpha, cos2kAlpha; // Precomputed scale rotation
     float fresnel_term;
+    float phiO;
     bool  trt;
 };
 

@@ -6,6 +6,7 @@
 
 #include <array>
 
+#include <BSDL/MTX/bsdf_chianghair_impl.h>
 #include <BSDL/SPI/bsdf_physicalhair_decl.h>
 
 BSDL_ENTER_NAMESPACE
@@ -25,19 +26,22 @@ PhysicalHairLobe<BSDF_ROOT>::PhysicalHairLobe(T*                 lobe,
          std::min(globals.regularize_roughness(data.lroughness),
                   globals.regularize_roughness(data.troughness)),
          globals.lambda_0,
-         true),
-    offset(data.offset)
+         true)
 {
+    this->offset = -data.offset;
+    // Frame's fallback basis can make phiO nonzero near the tangent.
+    this->phiO          = BSDLConfig::Fast::atan2f(globals.wo.dot(Base::frame.Y),
+                                          globals.wo.dot(Base::frame.X));
     Base::sample_filter = globals.get_sample_filter(Base::frame.Z, false);
 
     const float input_ior = CLAMP(data.IOR, 1.001f, BIG);
     const float eta       = LERP(
         CLAMP(data.force_eta, 0.0f, 1.0f), globals.relative_eta(data.IOR), input_ior);
-    lrough          = globals.regularize_roughness(data.lroughness);
-    trough          = globals.regularize_roughness(data.troughness);
-    arough          = CLAMP(data.aroughness, 0.01f, 1.0f);
-    scattering      = CLAMP(SQR(data.scattering), 0.0f, 0.99f);
-    const int debug = globals.path_roughness > 0 ? 0 : data.flags;
+    const float lrough     = globals.regularize_roughness(data.lroughness);
+    const float trough     = globals.regularize_roughness(data.troughness);
+    const float arough     = CLAMP(data.aroughness, 0.01f, 1.0f);
+    const float scattering = CLAMP(SQR(data.scattering), 0.0f, 0.99f);
+    const int   debug      = globals.path_roughness > 0 ? 0 : data.flags;
 
     // Compute hair coordinate system terms related to _wo_
     const float sinThetaO = CLAMP(globals.wo.dot(Base::frame.Z), -1.0f, 1.0f);
@@ -45,7 +49,7 @@ PhysicalHairLobe<BSDF_ROOT>::PhysicalHairLobe(T*                 lobe,
 
     constexpr auto fast_exp  = BSDLConfig::Fast::expf;
     constexpr auto fast_asin = BSDLConfig::Fast::asinf;
-    gammaO                   = fast_asin(data.h);
+    this->gammaO             = fast_asin(data.h);
 
     // Compute $\cos \thetat$ for refracted ray
     float sinThetaT = sinThetaO / eta;
@@ -55,236 +59,42 @@ PhysicalHairLobe<BSDF_ROOT>::PhysicalHairLobe(T*                 lobe,
     float etap      = sqrtf(SQR(eta) - SQR(sinThetaO)) / cosThetaO;
     float sinGammaT = data.h / etap;
     float cosGammaT = sqrtf(1 - SQR(sinGammaT));
-    gammaT          = fast_asin(sinGammaT);
+    this->gammaT    = fast_asin(sinGammaT);
 
     // Compute the transmittance _T_ of a single path through the cylinder
     float l          = 2 * cosGammaT / cosThetaT;
     Power absorption = globals.wave(data.absorption);
     Power tau([&](int i) { return fast_exp(-absorption[i] * l); }, globals.lambda_0);
 
-    ap = Ap(cosThetaO, eta, data.h, tau, globals.lambda_0);
-    ap[0] *= globals.wave(data.R_tint).clamped(0.0f, 1.0f);
-    ap[1] *= globals.wave(data.TT_tint).clamped(0.0f, 1.0f);
-    ap[2] *= globals.wave(data.TRT_tint).clamped(0.0f, 1.0f);
+    this->ap = Base::Ap(cosThetaO, eta, data.h, tau, globals.lambda_0);
+    this->ap[0] *= globals.wave(data.R_tint).clamped(0.0f, 1.0f);
+    this->ap[1] *= globals.wave(data.TT_tint).clamped(0.0f, 1.0f);
+    this->ap[2] *= globals.wave(data.TRT_tint).clamped(0.0f, 1.0f);
+
+    auto vs = variances(lrough, trough, arough, scattering, cosThetaO);
+    this->v = vs.first;
+    this->s = vs.second;
 
     // If debugging isolate lobes
     if (debug) {
         for (int i = 0; i <= P_MAX; ++i)
             if (i != (debug - 1))
-                ap[i] = Power::ZERO();
+                this->ap[i] = Power::ZERO();
     }
-    auto cdf = lobe_cdf();
+    // SPI's attenuation clamp uses probabilities from the pre-clamp weights.
     for (int i = 0; i <= P_MAX; ++i)
-        ap[i] = ap[i].clamped(0.0f, cdf.pdf(i));
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD StaticCdf<P_MAX + 1> PhysicalHairLobe<BSDF_ROOT>::lobe_cdf() const
-{
-    StaticCdf<P_MAX + 1> cdf;
+        this->cdf[i] = this->ap[i].max();
+    this->cdf.build();
     for (int i = 0; i <= P_MAX; ++i)
-        cdf[i] = ap[i].max();
-    const float total = cdf.build();
-    // if lobes are all 0, just pretend like we have some chance of sampling the
-    // last lobe (even though its 0 just to avoid special cases)
-    if (total == 0)
-        cdf[P_MAX] = 1;
-    return cdf;
-}
+        this->ap[i] = this->ap[i].clamped(0.0f, this->cdf.pdf(i));
+    this->has_energy = false;
+    for (int i = 0; i <= P_MAX; ++i)
+        this->has_energy |= !this->ap[i].is_zero();
 
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD Sample
-PhysicalHairLobe<BSDF_ROOT>::eval_impl(const Imath::V3f& wo, const Imath::V3f& wi) const
-{
-    constexpr auto           atan2f    = BSDLConfig::Fast::atan2f;
-    const float              sinThetaO = CLAMP(wo.z, -1.0f, 1.0f);
-    const float              cosThetaO = sqrtf(1 - SQR(sinThetaO));
-    const float              sinThetaI = CLAMP(wi.z, -1.0f, 1.0f);
-    const float              cosThetaI = sqrtf(1 - SQR(sinThetaI));
-    const float              phiI      = atan2(wi.y, wi.x);
-    std::array<float, P_MAX> sin2kAlpha, cos2kAlpha;
-    // Compute alpha terms for hair scales
-    auto sincosa = sincos_alpha(offset);
-    sin2kAlpha   = sincosa.first;
-    cos2kAlpha   = sincosa.second;
-
-    const float phiO = 0;
-    const float phi  = phiI - phiO;
-
-    auto   cdf    = lobe_cdf();
-    Sample sample = { wi };
-    BSDL_UNROLL()
-    for (int p = 0; p <= P_MAX; ++p) {
-        const float lobe_prob = cdf.pdf(p);
-        if (lobe_prob <= PDF_MIN)
-            continue;
-
-        // Compute sin/cos theta to account for scales
-        float sinThetaOp, cosThetaOp;
-        switch (p) {
-            case 0: {
-                sinThetaOp = sinThetaO * cos2kAlpha[1] - cosThetaO * sin2kAlpha[1];
-                cosThetaOp = cosThetaO * cos2kAlpha[1] + sinThetaO * sin2kAlpha[1];
-                break;
-            }
-            case 1: {
-                sinThetaOp = sinThetaO * cos2kAlpha[0] + cosThetaO * sin2kAlpha[0];
-                cosThetaOp = cosThetaO * cos2kAlpha[0] - sinThetaO * sin2kAlpha[0];
-                break;
-            }
-            case 2: {
-                sinThetaOp = sinThetaO * cos2kAlpha[2] + cosThetaO * sin2kAlpha[2];
-                cosThetaOp = cosThetaO * cos2kAlpha[2] - sinThetaO * sin2kAlpha[2];
-                break;
-            }
-            default: {
-                sinThetaOp = sinThetaO;
-                cosThetaOp = cosThetaO;
-                break;
-            }
-        }
-
-        // handle out of range from scale adjustment
-        cosThetaOp = fabsf(cosThetaOp);
-
-        auto vs = variances(lrough, trough, arough, scattering, cosThetaO);
-        std::array<float, P_MAX + 1> v = vs.first, s = vs.second;
-
-        const float lobe_pdf = Mp(cosThetaI, cosThetaOp, sinThetaI, sinThetaOp, v[p]) *
-                               Np(phi, p, s[p], gammaO, gammaT);
-
-        sample.update(ap[p], lobe_pdf, lobe_prob);
-
-        // NOTE: this should almost always be the case, but because the pdf is
-        // nudged during cdf normalization, we can end up with weights ever so
-        // slightly larger than 1.0 -- so just clamp
-        sample.weight = sample.weight.clamped(0, 1);
-        assert(sample.pdf >= 0);
-    }
-
-    sample.roughness = Base::roughness();
-    return sample;
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD Sample
-PhysicalHairLobe<BSDF_ROOT>::sample_impl(const Imath::V3f& wo,
-                                         const Imath::V3f& _rnd) const
-{
-    const float sinThetaO = CLAMP(wo.z, -1.0f, 1.0f);
-    const float cosThetaO = sqrtf(1 - SQR(sinThetaO));
-    int         p         = 0;
-    float       pdf       = 0;
-    Imath::V3f  rnd       = _rnd;
-    auto        cdf       = lobe_cdf();
-    rnd.x                 = cdf.sample(rnd.x, &p, &pdf);
-    std::array<float, P_MAX> sin2kAlpha, cos2kAlpha;
-    // Compute alpha terms for hair scales
-    auto sincosa = sincos_alpha(offset);
-    sin2kAlpha   = sincosa.first;
-    cos2kAlpha   = sincosa.second;
-
-    // Update sin/cos thetao to account for scales
-    float sinThetaOp, cosThetaOp;
-    switch (p) {
-        case 0: {
-            sinThetaOp = sinThetaO * cos2kAlpha[1] - cosThetaO * sin2kAlpha[1];
-            cosThetaOp = cosThetaO * cos2kAlpha[1] + sinThetaO * sin2kAlpha[1];
-            break;
-        }
-        case 1: {
-            sinThetaOp = sinThetaO * cos2kAlpha[0] + cosThetaO * sin2kAlpha[0];
-            cosThetaOp = cosThetaO * cos2kAlpha[0] - sinThetaO * sin2kAlpha[0];
-            break;
-        }
-        case 2: {
-            sinThetaOp = sinThetaO * cos2kAlpha[2] + cosThetaO * sin2kAlpha[2];
-            cosThetaOp = cosThetaO * cos2kAlpha[2] - sinThetaO * sin2kAlpha[2];
-            break;
-        }
-        default: {
-            sinThetaOp = sinThetaO;
-            cosThetaOp = cosThetaO;
-            break;
-        }
-    }
-
-    auto vs = variances(lrough, trough, arough, scattering, cosThetaO);
-    std::array<float, P_MAX + 1> v = vs.first, s = vs.second;
-
-    constexpr auto fast_exp    = BSDLConfig::Fast::expf;
-    constexpr auto fast_log    = BSDLConfig::Fast::logf;
-    constexpr auto fast_cos    = BSDLConfig::Fast::cosf;
-    constexpr auto fast_sincos = BSDLConfig::Fast::sincosf;
-    // Sample $M_p$ to compute $\thetai$
-    rnd.x           = MAX(rnd.x, 1e-5f);
-    float cosTheta  = 1 + v[p] * fast_log(rnd.x + (1 - rnd.x) * fast_exp(-2 / v[p]));
-    float sinTheta  = sqrtf(MAX(1 - SQR(cosTheta), 0.0f));
-    float cosPhi    = fast_cos(2 * PI * rnd.y);
-    float sinThetaI = -cosTheta * sinThetaOp + sinTheta * cosPhi * cosThetaOp;
-    float cosThetaI = sqrtf(MAX(1 - SQR(sinThetaI), 0.0f));
-
-    // Sample N_p to compute delta_phi
-    float dphi;
-    if (p < P_MAX)
-        dphi = Phi(p, gammaO, gammaT) + SampleTrimmedLogistic(rnd.z, s[p]);
-    else
-        dphi = 2 * PI * rnd.z;
-    // Compute wi from sampled hair scattering angles
-    const float phiO = 0;
-    float       phiI = phiO + dphi;
-    float       cos_phi_i, sin_phi_i;
-    fast_sincos(phiI, &sin_phi_i, &cos_phi_i);
-
-    Imath::V3f wi = { cos_phi_i * cosThetaI, sin_phi_i * cosThetaI, sinThetaI };
-    return eval_impl(wo, wi);
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD std::array<Power, P_MAX + 1>
-                   PhysicalHairLobe<BSDF_ROOT>::Ap(float       cosThetaO,
-                                float       eta,
-                                float       h,
-                                const Power T,
-                                float       lambda_0)
-{
-    std::array<Power, P_MAX + 1> ap;
-    // Compute $p=0$ attenuation at initial cylinder intersection
-    float cosGammaO = sqrtf(MAX(1 - h * h, 0.0f));
-    float cosTheta  = cosThetaO * cosGammaO;
-    float f         = fresnel_dielectric(cosTheta, eta);
-    ap[0]           = Power(f, 1);
-
-    // Compute $p=1$ attenuation term
-    ap[1] = SQR(1 - f) * T;
-
-    // Compute attenuation terms up to $p=_pMax_$
-    for (int p = 2; p < P_MAX; ++p)
-        ap[p] = ap[p - 1] * T * f;
-
-    // Compute attenuation term accounting for remaining orders of scattering
-    ap[P_MAX] = ap[P_MAX - 1] * f * T;
-    ap[P_MAX].update([&](int i, float v) { return v / MAX(1.0f - T[i] * f, 1e-5f); },
-                     lambda_0);
-    for (int p = 0; p <= P_MAX; p++) {
-        assert(ap[p].min(lambda_0) >= 0 && ap[p].max() <= 1);
-    }
-    return ap;
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD std::pair<std::array<float, P_MAX>, std::array<float, P_MAX>>
-                   PhysicalHairLobe<BSDF_ROOT>::sincos_alpha(float offset)
-{
-    constexpr auto           fast_sin = BSDLConfig::Fast::sinf;
-    std::array<float, P_MAX> sin2kAlpha, cos2kAlpha;
-    sin2kAlpha[0] = fast_sin(offset);
-    cos2kAlpha[0] = sqrtf(1 - SQR(sin2kAlpha[0]));
-    for (int i = 1; i < P_MAX; ++i) {
-        sin2kAlpha[i] = 2 * cos2kAlpha[i - 1] * sin2kAlpha[i - 1];
-        cos2kAlpha[i] = SQR(cos2kAlpha[i - 1]) - SQR(sin2kAlpha[i - 1]);
-    }
-    return { sin2kAlpha, cos2kAlpha };
+    // Cache probabilities for the final, clamped attenuation values.
+    for (int i = 0; i <= P_MAX; ++i)
+        this->cdf[i] = this->ap[i].max();
+    this->cdf.build();
 }
 
 template <typename BSDF_ROOT>
@@ -319,134 +129,6 @@ BSDL_INLINE_METHOD std::pair<std::array<float, P_MAX + 1>, std::array<float, P_M
     for (int p = 3; p <= P_MAX; ++p)
         s[p] = s[2]; // energy conservation lobe
     return { v, s };
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD float PhysicalHairLobe<BSDF_ROOT>::log_bessi0(float x)
-{
-    constexpr auto fast_log   = BSDLConfig::Fast::logf;
-    constexpr auto fast_log1p = BSDLConfig::Fast::log1pf;
-    float          ax         = fabsf(x);
-    if (ax < 3.75f) {
-        float y = SQR(x / 3.75f);
-        return fast_log1p(
-            y * (3.5156229f +
-                 y * (3.0899424f +
-                      y * (1.2067492f +
-                           y * (0.2659732f + y * (0.360768e-1f + y * 0.45813e-2f))))));
-    } else {
-        float y = 3.75f / ax;
-        return ax +
-               fast_log(1 / sqrtf(ax) *
-                        (0.39894228f +
-                         y * (0.1328592e-1f +
-                              y * (0.225319e-2f +
-                                   y * (-0.157565e-2f +
-                                        y * (0.916281e-2f +
-                                             y * (-0.2057706e-1f +
-                                                  y * (0.2635537e-1f +
-                                                       y * (-0.1647633e-1f +
-                                                            y * 0.392377e-2f)))))))));
-    }
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD float PhysicalHairLobe<BSDF_ROOT>::bessi0_time_exp(float x,
-                                                                      float exponent)
-{
-    constexpr auto fast_exp = BSDLConfig::Fast::expf;
-    float          ax       = fabsf(x);
-    if (ax < 3.75f) {
-        float y = SQR(x / 3.75f);
-        return fast_exp(exponent) *
-               (1.0f +
-                y * (3.5156229f +
-                     y * (3.0899424f +
-                          y * (1.2067492f + y * (0.2659732f + y * (0.360768e-1f +
-                                                                   y * 0.45813e-2f))))));
-    } else {
-        float y = 3.75f / ax;
-        return (fast_exp(ax + exponent) / sqrtf(ax)) *
-               (0.39894228f + y * (0.1328592e-1f +
-                                   y * (0.225319e-2f +
-                                        y * (-0.157565e-2f +
-                                             y * (0.916281e-2f +
-                                                  y * (-0.2057706e-1f +
-                                                       y * (0.2635537e-1f +
-                                                            y * (-0.1647633e-1f +
-                                                                 y * 0.392377e-2f))))))));
-    }
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD float PhysicalHairLobe<BSDF_ROOT>::Mp(float cosThetaI,
-                                                         float cosThetaO,
-                                                         float sinThetaI,
-                                                         float sinThetaO,
-                                                         float v)
-{
-    constexpr auto fast_exp = BSDLConfig::Fast::expf;
-    constexpr auto fast_log = BSDLConfig::Fast::logf;
-    constexpr auto sinhf    = BSDLConfig::Fast::sinhf;
-
-    float a = cosThetaI * cosThetaO / v;
-    float b = sinThetaI * sinThetaO / v;
-    assert(!std::isnan(a));
-    assert(!std::isnan(b));
-    float mp = v <= .1f
-                   ? fast_exp(log_bessi0(a) - b - 1 / v + 0.6931f + fast_log(1 / (2 * v)))
-                   : bessi0_time_exp(a, -b) / (sinhf(1 / v) * 2 * v);
-    assert(mp == mp);
-    return mp;
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD float
-PhysicalHairLobe<BSDF_ROOT>::Phi(int p, float gammaO, float gammaT)
-{
-    if (p % 2 == 0)
-        return (2 * p) * gammaT - 2 * gammaO;
-    else
-        return (2 * p) * gammaT - 2 * gammaO - PI;
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD float PhysicalHairLobe<BSDF_ROOT>::TrimmedLogistic(float x, float s)
-{
-    constexpr auto fast_exp = BSDLConfig::Fast::expf;
-
-    assert(x >= -PI);
-    assert(x <= PI);
-    const float t = std::min(fast_exp(PI / s), 1 / FLOAT_MIN);
-    const float y = std::max(fast_exp(-fabsf(x) / s), FLOAT_MIN);
-    return (t + 1) * y / ((t - 1) * s * SQR(1 + y));
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD float
-PhysicalHairLobe<BSDF_ROOT>::Np(float phi, int p, float s, float gammaO, float gammaT)
-{
-    if (p == P_MAX)
-        return ONEOVERPI * 0.5f;
-    float dphi = phi - Phi(p, gammaO, gammaT);
-    if (dphi > PI)
-        dphi -= 2 * PI;
-    if (dphi < -PI)
-        dphi += 2 * PI;
-    return TrimmedLogistic(dphi, s);
-}
-
-template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD float PhysicalHairLobe<BSDF_ROOT>::SampleTrimmedLogistic(float u,
-                                                                            float s)
-{
-    constexpr auto fast_exp = BSDLConfig::Fast::expf;
-    constexpr auto fast_log = BSDLConfig::Fast::logf;
-
-    const float t = std::min(fast_exp(PI / s), 1 / FLOAT_MIN);
-    const float x = -s * fast_log((1 + t) / (u * (1 - t) + t) - 1);
-    assert(!std::isnan(x));
-    return CLAMP(x, -PI, PI);
 }
 
 template <typename BSDF_ROOT>
@@ -549,11 +231,11 @@ HairDiffuseLobe<BSDF_ROOT>::eval_impl(const Imath::V3f& wo, const Imath::V3f& wi
     const float s    = ecc2s(eccentricity, anisotropy);
     const float v    = PhysicalHairLobe<BSDF_ROOT>::RemapLongitudinalRoughness(
         ecc2longrough(eccentricity, anisotropy));
-    const float D_theta = PhysicalHairLobe<BSDF_ROOT>::Mp(sin_i, sin_o, cos_i, cos_o, v);
-    const float D_phi   = fabsf(eccentricity) > 0.001f
-                              ? PhysicalHairLobe<BSDF_ROOT>::TrimmedLogistic(phi,
-                                                                           s)
-                              : 0.5f * ONEOVERPI; // Isotropic
+    const float D_theta =
+        mtx::ChiangHairLobe<BSDF_ROOT>::Mp(sin_i, sin_o, cos_i, cos_o, v);
+    const float D_phi = fabsf(eccentricity) > 0.001f
+                            ? mtx::ChiangHairLobe<BSDF_ROOT>::TrimmedLogistic(phi, s)
+                            : 0.5f * ONEOVERPI; // Isotropic
     return { wi, color, D_theta * D_phi, Base::roughness() };
 }
 
@@ -582,10 +264,11 @@ HairDiffuseLobe<BSDF_ROOT>::sample_impl(const Imath::V3f& wo, const Imath::V3f& 
     // Flip scattered phi depending on ecc sign
     const float flip = eccentricity >= 0 ? -1 : 1;
     const float s    = ecc2s(eccentricity, anisotropy);
-    const float phi  = fabsf(eccentricity) > 0.001f
-                           ? PhysicalHairLobe<BSDF_ROOT>::SampleTrimmedLogistic(rnd.z, s)
-                           : (rnd.z * 2 - 1) * PI; // Isotropic
-    float       sin_phi, cos_phi;
+    const float phi =
+        fabsf(eccentricity) > 0.001f
+            ? mtx::ChiangHairLobe<BSDF_ROOT>::SampleTrimmedLogistic(rnd.z, s)
+            : (rnd.z * 2 - 1) * PI; // Isotropic
+    float sin_phi, cos_phi;
     sincosf(phi, &sin_phi, &cos_phi);
     const Imath::V3f wi = { sin_theta * cos_phi * flip, sin_theta * sin_phi, cos_theta };
     return eval_impl(wo, wi);
@@ -707,6 +390,8 @@ HairSpecularLobe<BSDF_ROOT>::HairSpecularLobe(T*                 lobe,
         color        = f * globals.wave(data.tint);
         fresnel_term = f;
     }
+    phiO = BSDLConfig::Fast::atan2f(globals.wo.dot(Base::frame.Y),
+                                    globals.wo.dot(Base::frame.X));
 }
 
 template <typename BSDF_ROOT>
@@ -721,8 +406,7 @@ HairSpecularLobe<BSDF_ROOT>::eval_impl(const Imath::V3f& wo, const Imath::V3f& w
     const float cosThetaO = sqrtf(1 - SQR(sinThetaO));
     const float phiI      = fast_atan2(wi.y, wi.x);
 
-    const float phiO = 0;
-    const float phi  = phiI - phiO;
+    const float phi = phiI - phiO;
 
     Power weight = color;
     // Compute sin/cos theta to account for scales
@@ -738,9 +422,9 @@ HairSpecularLobe<BSDF_ROOT>::eval_impl(const Imath::V3f& wo, const Imath::V3f& w
     cosThetaOp = fabsf(cosThetaOp);
     int p      = trt ? 2 : 0;
 
-    const float pdf = PhysicalHairLobe<BSDF_ROOT>::Mp(
+    const float pdf = mtx::ChiangHairLobe<BSDF_ROOT>::Mp(
                           cosThetaI, cosThetaOp, sinThetaI, sinThetaOp, long_v) *
-                      PhysicalHairLobe<BSDF_ROOT>::Np(phi, p, azim_s, gammaO, gammaT);
+                      mtx::ChiangHairLobe<BSDF_ROOT>::Np(phi, p, azim_s, gammaO, gammaT);
 
     return { wi, weight, pdf, Base::roughness() };
 }
@@ -752,8 +436,8 @@ HairSpecularLobe<BSDF_ROOT>::sample_impl(const Imath::V3f& wo,
 {
     constexpr auto fast_log    = BSDLConfig::Fast::logf;
     constexpr auto expf        = BSDLConfig::Fast::expf;
-    constexpr auto fast_sincos = BSDLConfig::Fast::sincosf;
     constexpr auto cosf        = BSDLConfig::Fast::cosf;
+    constexpr auto fast_sincos = BSDLConfig::Fast::sincosf;
 
     const float sinThetaO = CLAMP(wo.z, -1.0f, 1.0f);
     const float cosThetaO = sqrtf(1 - SQR(sinThetaO));
@@ -778,12 +462,11 @@ HairSpecularLobe<BSDF_ROOT>::sample_impl(const Imath::V3f& wo,
     int   p         = trt ? 2 : 0;
 
     // Sample N_p to compute delta_phi
-    float dphi = PhysicalHairLobe<BSDF_ROOT>::Phi(p, gammaO, gammaT) +
-                 PhysicalHairLobe<BSDF_ROOT>::SampleTrimmedLogistic(rnd.z, azim_s);
+    float dphi = mtx::ChiangHairLobe<BSDF_ROOT>::Phi(p, gammaO, gammaT) +
+                 mtx::ChiangHairLobe<BSDF_ROOT>::SampleTrimmedLogistic(rnd.z, azim_s);
     // Compute wi from sampled hair scattering angles
-    const float phiO = 0;
-    float       phiI = phiO + dphi;
-    float       cos_phi_i, sin_phi_i;
+    float phiI = phiO + dphi;
+    float cos_phi_i, sin_phi_i;
     fast_sincos(phiI, &sin_phi_i, &cos_phi_i);
 
     Imath::V3f wi = { cos_phi_i * cosThetaI, sin_phi_i * cosThetaI, sinThetaI };
