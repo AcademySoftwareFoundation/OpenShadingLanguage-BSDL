@@ -5,11 +5,18 @@
 #pragma once
 
 #include <array>
+#include <tuple>
 
 #include <BSDL/bsdf_decl.h>
 #include <BSDL/cdf_decl.h>
 
 BSDL_ENTER_NAMESPACE
+
+namespace spi
+{
+template <typename BSDF_ROOT> struct HairDiffuseLobe;
+template <typename BSDF_ROOT> struct HairSpecularLobe;
+} // namespace spi
 
 namespace mtx
 {
@@ -83,7 +90,9 @@ template <typename BSDF_ROOT> struct ChiangHairLobe : public Lobe<BSDF_ROOT> {
     BSDL_INLINE_METHOD Sample sample_impl(const Imath::V3f& wo,
                                           const Imath::V3f& _rnd) const;
 
-    BSDL_INLINE_METHOD StaticCdf<P_MAX + 1> lobe_cdf() const;
+  protected:
+    template <typename> friend struct spi::HairDiffuseLobe;
+    template <typename> friend struct spi::HairSpecularLobe;
 
     static BSDL_INLINE_METHOD std::array<Power, P_MAX + 1>
     Ap(float cosThetaO, float eta, float h, const Power T, float lambda_0);
@@ -102,14 +111,34 @@ template <typename BSDF_ROOT> struct ChiangHairLobe : public Lobe<BSDF_ROOT> {
     static BSDL_INLINE_METHOD float
     Np(float phi, int p, float s, float gammaO, float gammaT);
     static BSDL_INLINE_METHOD float SampleTrimmedLogistic(float u, float s);
-
-    std::array<Power, P_MAX + 1> ap;
-    std::array<float, P_MAX + 1> v, s;
+    // The constructors initialize ap, cdf and has_energy together. Do not
+    // mutate ap without rebuilding the cached CDF and energy flag as well.
+    std::array<Power, P_MAX + 1> ap{};
+    StaticCdf<P_MAX + 1>         cdf{};
+    std::array<float, P_MAX + 1> v{}, s{};
     // These are for angles from -pi/2 to pi/2
-    float gammaO, gammaT;
-    float phiO;
-    float offset;
+    float gammaO = 0.0f, gammaT = 0.0f;
+    float phiO       = 0.0f;
+    float offset     = 0.0f;
     bool  has_energy = false;
+
+    // Root/frame-only constructor for derived lobes. Each derived constructor
+    // initializes its own scattering parameters and attenuation state.
+    template <typename T>
+    BSDL_INLINE_METHOD ChiangHairLobe(T*,
+                                      const Imath::V3f& tangent,
+                                      const Imath::V3f& wo,
+                                      float             roughness,
+                                      float             lambda_0,
+                                      bool              tr);
+
+    static BSDL_INLINE_METHOD std::tuple<float, float>
+                              cuticle_angles(float                           sinThetaO,
+                                             float                           cosThetaO,
+                                             int                             p,
+                                             bool                            absolute_cosine,
+                                             const std::array<float, P_MAX>& sin2kAlpha,
+                                             const std::array<float, P_MAX>& cos2kAlpha);
 };
 
 } // namespace mtx

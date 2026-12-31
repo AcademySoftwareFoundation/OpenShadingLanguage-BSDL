@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <tuple>
 
 #include <BSDL/MTX/bsdf_chianghair_decl.h>
 
@@ -12,6 +13,18 @@ BSDL_ENTER_NAMESPACE
 
 namespace mtx
 {
+
+template <typename BSDF_ROOT>
+template <typename T>
+BSDL_INLINE_METHOD ChiangHairLobe<BSDF_ROOT>::ChiangHairLobe(T*                lobe,
+                                                             const Imath::V3f& tangent,
+                                                             const Imath::V3f& wo,
+                                                             float             roughness,
+                                                             float             lambda_0,
+                                                             bool              tr):
+    Base(lobe, tangent, wo, roughness, lambda_0, tr)
+{
+}
 
 template <typename BSDF_ROOT>
 template <typename T>
@@ -65,18 +78,44 @@ BSDL_INLINE_METHOD ChiangHairLobe<BSDF_ROOT>::ChiangHairLobe(T*                 
     ap[2] *= globals.wave(data.TRT_tint).clamped(0.0f, BIG);
     ap[3] *= globals.wave(data.TRT_tint).clamped(0.0f, BIG);
 
-    for (int i = 0; i <= P_MAX; ++i)
+    for (int i = 0; i <= P_MAX; ++i) {
         has_energy |= !ap[i].is_zero();
+        cdf[i] = ap[i].max();
+    }
+    cdf.build();
 }
 
 template <typename BSDF_ROOT>
-BSDL_INLINE_METHOD StaticCdf<P_MAX + 1> ChiangHairLobe<BSDF_ROOT>::lobe_cdf() const
+BSDL_INLINE_METHOD std::tuple<float, float>
+                   ChiangHairLobe<BSDF_ROOT>::cuticle_angles(float                           sinThetaO,
+                                          float                           cosThetaO,
+                                          int                             p,
+                                          bool                            absolute_cosine,
+                                          const std::array<float, P_MAX>& sin2kAlpha,
+                                          const std::array<float, P_MAX>& cos2kAlpha)
 {
-    StaticCdf<P_MAX + 1> cdf;
-    for (int i = 0; i <= P_MAX; ++i)
-        cdf[i] = ap[i].max();
-    cdf.build();
-    return cdf;
+    float sinThetaOp, cosThetaOp;
+    switch (p) {
+        case 0:
+            sinThetaOp = sinThetaO * cos2kAlpha[1] + cosThetaO * sin2kAlpha[1];
+            cosThetaOp = cosThetaO * cos2kAlpha[1] - sinThetaO * sin2kAlpha[1];
+            break;
+        case 1:
+            sinThetaOp = sinThetaO * cos2kAlpha[0] - cosThetaO * sin2kAlpha[0];
+            cosThetaOp = cosThetaO * cos2kAlpha[0] + sinThetaO * sin2kAlpha[0];
+            break;
+        case 2:
+            sinThetaOp = sinThetaO * cos2kAlpha[2] - cosThetaO * sin2kAlpha[2];
+            cosThetaOp = cosThetaO * cos2kAlpha[2] + sinThetaO * sin2kAlpha[2];
+            break;
+        default:
+            sinThetaOp = sinThetaO;
+            cosThetaOp = cosThetaO;
+            break;
+    }
+    if (absolute_cosine)
+        cosThetaOp = fabsf(cosThetaOp);
+    return std::make_tuple(sinThetaOp, cosThetaOp);
 }
 
 template <typename BSDF_ROOT>
@@ -86,59 +125,28 @@ BSDL_INLINE_METHOD Sample ChiangHairLobe<BSDF_ROOT>::eval_impl(const Imath::V3f&
     if (!has_energy)
         return {};
 
-    constexpr auto           atan2f    = BSDLConfig::Fast::atan2f;
     const float              sinThetaO = CLAMP(wo.z, -1.0f, 1.0f);
     const float              cosThetaO = sqrtf(1 - SQR(sinThetaO));
     const float              sinThetaI = CLAMP(wi.z, -1.0f, 1.0f);
     const float              cosThetaI = sqrtf(1 - SQR(sinThetaI));
-    const float              phiI      = atan2f(wi.y, wi.x);
+    const float              phiI      = BSDLConfig::Fast::atan2f(wi.y, wi.x);
+    const float              phi       = phiI - phiO;
+    Sample                   sample    = { wi };
     std::array<float, P_MAX> sin2kAlpha, cos2kAlpha;
-    // Compute alpha terms for hair scales
-    auto sincosa = sincos_alpha(offset);
-    sin2kAlpha   = sincosa.first;
-    cos2kAlpha   = sincosa.second;
-
-    const float phi = phiI - phiO;
-
-    auto   cdf    = lobe_cdf();
-    Sample sample = { wi };
+    auto                     sincosa = sincos_alpha(offset);
+    sin2kAlpha                       = sincosa.first;
+    cos2kAlpha                       = sincosa.second;
     BSDL_UNROLL()
     for (int p = 0; p <= P_MAX; ++p) {
         const float lobe_prob = cdf.pdf(p);
         if (lobe_prob <= PDF_MIN)
             continue;
 
-        // Compute sin/cos theta to account for scales
-        float sinThetaOp, cosThetaOp;
-        switch (p) {
-            case 0: {
-                sinThetaOp = sinThetaO * cos2kAlpha[1] + cosThetaO * sin2kAlpha[1];
-                cosThetaOp = cosThetaO * cos2kAlpha[1] - sinThetaO * sin2kAlpha[1];
-                break;
-            }
-            case 1: {
-                sinThetaOp = sinThetaO * cos2kAlpha[0] - cosThetaO * sin2kAlpha[0];
-                cosThetaOp = cosThetaO * cos2kAlpha[0] + sinThetaO * sin2kAlpha[0];
-                break;
-            }
-            case 2: {
-                sinThetaOp = sinThetaO * cos2kAlpha[2] - cosThetaO * sin2kAlpha[2];
-                cosThetaOp = cosThetaO * cos2kAlpha[2] + sinThetaO * sin2kAlpha[2];
-                break;
-            }
-            default: {
-                sinThetaOp = sinThetaO;
-                cosThetaOp = cosThetaO;
-                break;
-            }
-        }
-
-        // handle out of range from scale adjustment
-        cosThetaOp = fabsf(cosThetaOp);
+        const auto [sinThetaOp, cosThetaOp] =
+            cuticle_angles(sinThetaO, cosThetaO, p, true, sin2kAlpha, cos2kAlpha);
 
         const float lobe_pdf = Mp(cosThetaI, cosThetaOp, sinThetaI, sinThetaOp, v[p]) *
                                Np(phi, p, s[p], gammaO, gammaT);
-
         sample.update(ap[p], lobe_pdf, lobe_prob);
         assert(sample.pdf >= 0);
     }
@@ -159,38 +167,17 @@ ChiangHairLobe<BSDF_ROOT>::sample_impl(const Imath::V3f& wo, const Imath::V3f& _
     int         p         = 0;
     float       pdf       = 0;
     Imath::V3f  rnd       = _rnd;
-    auto        cdf       = lobe_cdf();
     rnd.x                 = cdf.sample(rnd.x, &p, &pdf);
-    std::array<float, P_MAX> sin2kAlpha, cos2kAlpha;
-    // Compute alpha terms for hair scales
-    auto sincosa = sincos_alpha(offset);
-    sin2kAlpha   = sincosa.first;
-    cos2kAlpha   = sincosa.second;
 
-    // Update sin/cos thetao to account for scales
-    float sinThetaOp, cosThetaOp;
-    switch (p) {
-        case 0: {
-            sinThetaOp = sinThetaO * cos2kAlpha[1] + cosThetaO * sin2kAlpha[1];
-            cosThetaOp = cosThetaO * cos2kAlpha[1] - sinThetaO * sin2kAlpha[1];
-            break;
-        }
-        case 1: {
-            sinThetaOp = sinThetaO * cos2kAlpha[0] - cosThetaO * sin2kAlpha[0];
-            cosThetaOp = cosThetaO * cos2kAlpha[0] + sinThetaO * sin2kAlpha[0];
-            break;
-        }
-        case 2: {
-            sinThetaOp = sinThetaO * cos2kAlpha[2] - cosThetaO * sin2kAlpha[2];
-            cosThetaOp = cosThetaO * cos2kAlpha[2] + sinThetaO * sin2kAlpha[2];
-            break;
-        }
-        default: {
-            sinThetaOp = sinThetaO;
-            cosThetaOp = cosThetaO;
-            break;
-        }
-    }
+    std::array<float, P_MAX> sin2kAlpha, cos2kAlpha;
+    auto                     sincosa = sincos_alpha(offset);
+    sin2kAlpha                       = sincosa.first;
+    cos2kAlpha                       = sincosa.second;
+
+    // Both original samplers use the signed cosine; only evaluation takes its
+    // absolute value after cuticle rotation.
+    const auto [sinThetaOp, cosThetaOp] =
+        cuticle_angles(sinThetaO, cosThetaO, p, false, sin2kAlpha, cos2kAlpha);
 
     constexpr auto fast_exp    = BSDLConfig::Fast::expf;
     constexpr auto fast_log    = BSDLConfig::Fast::logf;
